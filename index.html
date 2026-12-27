@@ -42,7 +42,7 @@ button:focus-visible{outline:3px solid #6f93e8;outline-offset:2px}
     <button id="door" aria-pressed="false">開門</button>
   </div>
 </footer>
-<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"}}</script>
+<script type="importmap">{"imports":{"three":"./three.module.min.js"}}</script>
 <script type="module">
 {
 // The model is in metres: x to the right, y towards the back windows, z up.
@@ -58,8 +58,9 @@ const VIEWS = [ // name, position, heading in degrees (0 = towards the windows, 
 const fail = msg => { $('load').hidden = false; $('bar').hidden = true; $('loadText').textContent = msg; };
 
 const start = async () => {
+  if (!document.createElement('canvas').getContext('webgl2')) throw new Error('no-3d');
   const THREE = await import('three');
-  const { MeshoptDecoder } = await import('https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/libs/meshopt_decoder.module.js');
+  const { MeshoptDecoder } = await import('./meshopt_decoder.module.js');
   await MeshoptDecoder.ready;
 
   const info = await (await fetch('library.json')).json();
@@ -220,7 +221,11 @@ const start = async () => {
   sizer.observe($('stage'));
   $('load').hidden = true;
 };
-start().catch(e => { console.error(e); fail('模型打不開。請重新整理，或換 Chrome、Edge、Safari 的最新版再試。'); });
+start().catch(e => {
+  console.error(e);
+  fail(e.message === 'no-3d' ? '這個瀏覽器沒有開啟 3D 繪圖，所以看不到模型。請換 Chrome、Edge 或 Safari 的最新版。'
+    : '模型沒有載入完成。請檢查網路，再重新整理一次。');
+});
 }
 </script>
 </body>
