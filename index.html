@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>希恩絲圖書館 3D 模型</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fbf7f1,#1b2233);--ink:light-dark(#22293a,#f3eee6);--soft:light-dark(#5b6172,#bfc3d0);--line:light-dark(#d9cfc2,#3b4560);--on:light-dark(#243f78,#dfe7fb);--on-ink:light-dark(#fff,#1b2233)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Noto Sans TC","PingFang TC","Microsoft JhengHei",system-ui,sans-serif;display:flex;flex-direction:column;overflow:hidden}
+#stage{position:relative;flex:1;min-height:0;background:#3a2c22}
+canvas{display:block;width:100%;height:100%;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+canvas:focus-visible{outline:3px solid #8fb2ff;outline-offset:-3px}
+#load{position:absolute;inset:0;display:grid;place-content:center;gap:10px;text-align:center;color:#fff;padding:20px}
+#load[hidden]{display:none}
+progress{width:min(260px,70vw);accent-color:#8fb2ff}
+footer{display:flex;flex-wrap:wrap;align-items:center;gap:8px 24px;padding:10px 16px;border-top:1px solid var(--line)}
+h1{font-size:18px;line-height:1.3;margin:0}
+p{margin:0;font-size:14px;color:var(--soft)}
+.head{flex:1 1 240px}
+.row{display:flex;flex-wrap:wrap;gap:6px}
+button{font:inherit;min-height:44px;padding:0 14px;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;cursor:pointer}
+button[aria-pressed=true]{background:var(--on);color:var(--on-ink);border-color:var(--on)}
+button:focus-visible{outline:3px solid #6f93e8;outline-offset:2px}
+@media(max-width:700px){footer{padding:8px 10px;gap:8px}.head{flex-basis:100%}button{padding:0 11px;font-size:15px}}
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="view" tabindex="0" aria-label="圖書館 3D 模型，拖曳可以轉視角"></canvas>
+  <div id="load" role="status"><span id="loadText">模型載入中…</span><progress id="bar" max="1" value="0"></progress></div>
+</div>
+<footer>
+  <div class="head"><h1>希恩絲圖書館 3D 模型</h1>
+  <p>拖曳轉視角，滾輪或雙指捏合前進後退，右鍵或雙指拖曳移動。</p></div>
+  <div class="row" id="views" role="group" aria-label="視角"></div>
+  <div class="row">
+    <button id="night" aria-pressed="false">夜間</button>
+    <button id="door" aria-pressed="false">開門</button>
+  </div>
+</footer>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"}}</script>
+<script type="module">
+{
+// The model is in metres: x to the right, y towards the back windows, z up.
+// Light is pre-computed per vertex, once for day and once for night, so nothing is lit at run time.
+const $ = id => document.getElementById(id);
+const VIEWS = [ // name, position, heading in degrees (0 = towards the windows, 90 = left), pitch
+  ['stairs', '樓梯口', [7.72, 4.3, 5.95], 0, -4],
+  ['window', '後窗走廊', [6.9, 12.02, 5.95], 90, -2],
+  ['doorway', '閱覽室門口', [-7.62, 2.3, 5.95], 0, -2],
+  ['reading', '閱覽室', [-14.51, 4.12, 6.0], 0, -2],
+  ['ground', '一樓', [0, 0.1, 1.55], 0, 5],
+];
+const fail = msg => { $('load').hidden = false; $('bar').hidden = true; $('loadText').textContent = msg; };
+
+const start = async () => {
+  const THREE = await import('three');
+  const { MeshoptDecoder } = await import('https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/libs/meshopt_decoder.module.js');
+  await MeshoptDecoder.ready;
+
+  const info = await (await fetch('library.json')).json();
+  const res = await fetch(info.file);
+  if (!res.ok) throw new Error('model ' + res.status);
+  // The model travels as base64 in a JSON file, so every visitor's browser can fetch it.
+  const packed = new Uint8Array(info.size);
+  const reader = res.body.getReader();
+  for (let at = 0; ;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    packed.set(value, at); at += value.length;
+    $('bar').value = at / info.size;
+    $('loadText').textContent = `模型載入中… ${(at / 1e6).toFixed(1)} / ${(info.size / 1e6).toFixed(1)} MB`;
+  }
+  const text = atob(JSON.parse(new TextDecoder().decode(packed)).base64);
+  const raw = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) raw[i] = text.charCodeAt(i);
+
+  const canvas = $('view');
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.setClearColor(0x3a2c22);
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(57, 1, 0.06, 400);
+  camera.rotation.order = 'ZXY';
+  const night = { value: 0 };
+  let queued = false;
+  const draw = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; renderer.render(scene, camera); }); } };
+
+  const loader = new THREE.TextureLoader();
+  const picture = (name, wrap = THREE.RepeatWrapping) => {
+    const t = loader.load(name, draw);
+    t.wrapS = t.wrapT = wrap;
+    t.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+    return t;
+  };
+  const VERT = uv => `attribute vec4 day, dark; varying vec3 tint; varying vec2 st; uniform float night;
+    void main(){ tint = mix(day.rgb, dark.rgb, night); vec4 w = modelMatrix * vec4(position, 1.); st = ${uv};
+    gl_Position = projectionMatrix * viewMatrix * w; }`;
+  const material = (frag, uv = 'vec2(0.)', map = null, gain = 1) => new THREE.ShaderMaterial({
+    uniforms: { night, map: { value: map }, gain: { value: gain } }, vertexShader: VERT(uv), side: THREE.DoubleSide,
+    fragmentShader: `varying vec3 tint; varying vec2 st; uniform sampler2D map; uniform float gain; void main(){ gl_FragColor = vec4(${frag}, 1.); }` });
+  const LIT = 'texture2D(map, st).rgb * tint * 1.3';
+  const MATS = {
+    v: material('tint'),
+    herring: material(LIT, 'vec2(w.x - w.y, w.x + w.y) * .70710678 / 1.45', picture('herring.jpg')),
+    plank: material(LIT, 'w.xy / vec2(1.28, 2.6)', picture('plank.jpg')),
+    cloth: material(LIT, 'uv', picture('cloth_day.jpg')),
+  };
+  // Scenery outside: a far sky, then castle, trees, rose hedges and branches at their own distances.
+  const scenery = {};
+  const outside = name => scenery[name] ??= new THREE.ShaderMaterial({
+    uniforms: { night, map: { value: picture(`${name}_day.webp`, THREE.ClampToEdgeWrapping) }, dark: { value: picture(`${name}_night.webp`, THREE.ClampToEdgeWrapping) } },
+    vertexShader: 'varying vec2 st; void main(){ st = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }',
+    fragmentShader: 'varying vec2 st; uniform sampler2D map, dark; uniform float night; void main(){ gl_FragColor = night > .5 ? texture2D(dark, st) : texture2D(map, st); }',
+    transparent: name !== 'sky', depthWrite: false, side: THREE.DoubleSide });
+  const byName = { view: new THREE.Group(), static: new THREE.Group(), open: new THREE.Group(), closed: new THREE.Group(), day: new THREE.Group(), night: new THREE.Group() };
+
+  const unpack = ([at, length], count, stride, mode) => {
+    const out = new Uint8Array(count * stride);
+    MeshoptDecoder.decodeGltfBuffer(out, count, stride, raw.subarray(at, at + length), mode);
+    return out.buffer;
+  };
+  for (const p of info.parts) {
+    const g = new THREE.BufferGeometry();
+    const pos = new THREE.InterleavedBuffer(new Uint16Array(unpack(p.pos, p.verts, 8, 'ATTRIBUTES')), 4);
+    g.setAttribute('position', new THREE.InterleavedBufferAttribute(pos, 3, 0, true));
+    if (p.col) {
+      const col = new THREE.InterleavedBuffer(new Uint8Array(unpack(p.col, p.verts, 8, 'ATTRIBUTES')), 8);
+      g.setAttribute('day', new THREE.InterleavedBufferAttribute(col, 4, 0, true));
+      g.setAttribute('dark', new THREE.InterleavedBufferAttribute(col, 4, 4, true));
+    }
+    if (p.uv) g.setAttribute('uv', new THREE.BufferAttribute(new Uint16Array(unpack(p.uv, p.verts, 4, 'ATTRIBUTES')), 2, true));
+    g.setIndex(new THREE.BufferAttribute(new Uint32Array(unpack(p.idx, p.indices, 4, 'TRIANGLES')), 1));
+    const mat = p.image ? outside(p.image) : p.glow ? material(`vec3(${p.color.map(c => c.toFixed(3))})`) : MATS[p.kind];
+    const mesh = new THREE.Mesh(g, mat);
+    mesh.frustumCulled = false;
+    mesh.renderOrder = p.image ? p.order + 1 : 0;
+    mesh.scale.setScalar(p.span ?? info.span);
+    mesh.position.fromArray(p.lo ?? info.lo);
+    byName[p.group].add(mesh);
+  }
+  scene.add(...Object.values(byName));
+
+  // Camera: look around by dragging, walk with the wheel or a pinch, slide with the right button or two fingers.
+  let yaw = 0, pitch = 0;
+  const clamp = THREE.MathUtils.clamp, rad = THREE.MathUtils.degToRad;
+  const place = () => {
+    pitch = clamp(pitch, -1.5, 1.5);
+    info.room.forEach(([a, b], i) => camera.position.setComponent(i, clamp(camera.position.getComponent(i), a, b)));
+    camera.rotation.set(Math.PI / 2 + pitch, 0, yaw);
+    draw();
+  };
+  const mark = id => { for (const b of $('views').children) b.setAttribute('aria-pressed', b.id === id); };
+  const go = v => { camera.position.fromArray(v[2]); yaw = rad(v[3]); pitch = rad(v[4]); mark(v[0]); place(); };
+  const dir = new THREE.Vector3();
+  const walk = (ahead, right, up) => {
+    for (const [amount, x, y, z] of [[ahead, 0, 0, -1], [right, 1, 0, 0], [up, 0, 1, 0]])
+      camera.position.addScaledVector(dir.set(x, y, z).applyEuler(camera.rotation), amount);
+    mark(''); place();
+  };
+
+  const fingers = new Map();
+  const middle = () => { const [a, b] = [...fingers.values()]; return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, gap: Math.hypot(a.x - b.x, a.y - b.y) }; };
+  canvas.addEventListener('pointerdown', e => { canvas.setPointerCapture(e.pointerId); fingers.set(e.pointerId, { x: e.clientX, y: e.clientY }); });
+  for (const n of ['pointerup', 'pointercancel']) canvas.addEventListener(n, e => fingers.delete(e.pointerId));
+  canvas.addEventListener('pointermove', e => {
+    const f = fingers.get(e.pointerId);
+    if (!f) return;
+    const before = fingers.size === 2 ? middle() : null;
+    const dx = e.clientX - f.x, dy = e.clientY - f.y;
+    f.x = e.clientX; f.y = e.clientY;
+    if (before) {
+      const m = middle();
+      walk((m.gap - before.gap) * 0.012, (before.x - m.x) * 0.01, (m.y - before.y) * 0.01);
+    } else if (fingers.size === 1) {
+      if (e.buttons & 6 || e.shiftKey) walk(0, -dx * 0.01, dy * 0.01);
+      else { const k = rad(camera.fov) / canvas.clientHeight; yaw += dx * k; pitch += dy * k; mark(''); place(); }
+    }
+  });
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+  canvas.addEventListener('wheel', e => { e.preventDefault(); walk(clamp(-e.deltaY * (e.deltaMode ? 0.1 : 0.004), -1, 1), 0, 0); }, { passive: false });
+  canvas.addEventListener('keydown', e => {
+    const step = { ArrowUp: [.3, 0, 0], ArrowDown: [-.3, 0, 0], w: [.3, 0, 0], s: [-.3, 0, 0], a: [0, -.3, 0], d: [0, .3, 0] }[e.key];
+    if (step) walk(...step);
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { yaw += e.key === 'ArrowLeft' ? .08 : -.08; mark(''); place(); }
+    else return;
+    e.preventDefault();
+  });
+
+  const buttons = VIEWS.map(v => {
+    const b = document.createElement('button');
+    b.id = v[0]; b.textContent = v[1]; b.onclick = () => go(v);
+    return b;
+  });
+  $('views').append(...buttons);
+  const show = () => {
+    const dark = $('night').getAttribute('aria-pressed') === 'true', open = $('door').getAttribute('aria-pressed') === 'true';
+    night.value = dark ? 1 : 0;
+    byName.day.visible = !dark; byName.night.visible = dark;
+    byName.open.visible = open; byName.closed.visible = !open;
+    draw();
+  };
+  for (const id of ['night', 'door']) $(id).onclick = () => { $(id).setAttribute('aria-pressed', $(id).getAttribute('aria-pressed') !== 'true'); show(); };
+
+  const fit = () => {
+    const w = $('stage').clientWidth, h = $('stage').clientHeight;
+    if (!w || !h) return;
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h;
+    camera.fov = clamp(THREE.MathUtils.radToDeg(2 * Math.atan(0.95 / camera.aspect)), 57, 78);
+    camera.updateProjectionMatrix();
+    renderer.render(scene, camera);
+  };
+  show(); go(VIEWS[0]); fit();
+  const sizer = new ResizeObserver(fit);
+  sizer.observe($('stage'));
+  $('load').hidden = true;
+};
+start().catch(e => { console.error(e); fail('模型打不開。請重新整理，或換 Chrome、Edge、Safari 的最新版再試。'); });
+}
+</script>
+</body>
+</html>
